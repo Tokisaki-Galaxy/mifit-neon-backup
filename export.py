@@ -44,8 +44,6 @@ RAW_KEYS = [
     "valid_stand",
     "intensity",
     "headset",
-    "light_sensitivity_value",
-    "body_momentum",
     "vitality",
     "training_load",
     "vo2_max",
