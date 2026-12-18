@@ -4,3 +4,6 @@ archive/
 logs/
 sync.lock
 .neon-debug.log
+
+__pycache__/
+*.pyc

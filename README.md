@@ -44,9 +44,13 @@ mifit-neon-backup
 | `mifit_stress_daily` | `date` | 压力平均值、极值和各区间时长 |
 | `mifit_weight` | `epoch_s` | 体重和 BMI |
 | `mifit_workouts` | `start_epoch_s` | 运动摘要 |
+| `mifit_workout_detail` | `start_epoch_s` | 运动详情 JSON，含逐秒样本和 GPS 轨迹 |
+| `mifit_profile` | 单行 | 用户档案和每日目标，保留原始字段 |
+| `mifit_raw` | `key, time` | 全部原始健康 key 的完整行，含 `light_sensitivity_value`、`body_momentum`、`calories`、`valid_stand` 等 |
+| `mifit_daily_report` | `key, tag, time` | 每日汇总接口原始行，含 `goal` 和心率区间等扩展字段 |
 | `mifit_sync_state` | 单行 | 最近同步时间、日期范围、写入行数、状态和错误 |
 
-各表字段与小米运动健康云端字段一一对应，空值存 `null`。没有同步手机页面级位置数据，也不导出运动 GPS 轨迹。
+各表字段与小米运动健康云端字段一一对应，空值存 `null`。`export.py` 通过 `mifit` SDK 一次拉取全部数据域、53 个原始 key、每日汇总和用户档案；本地 `archive/` 保存原始 JSON 快照。
 
 ## 服务器运维
 
@@ -70,7 +74,7 @@ cd /home/ubuntu/mifit-neon-backup
 ```powershell
 cd Z:\Code\GitHub\mifit-neon-backup
 npm install
-\$env:MIFIT_BIN="C:\Users\tokisaki\.conda\envs\mifit\Scripts\mifit.exe"
+$env:MIFIT_PYTHON="C:\Users\tokisaki\.conda\envs\mifit\python.exe"
 node sync.mjs --from 2026-12-15 --to 2026-12-18
 node sync.mjs --verify
 ```
@@ -81,5 +85,6 @@ node sync.mjs --verify
 
 - 手环本地健康数据约保留 7 天，超过期限且手机长期未同步会丢段；手机端小米运动健康需要保持后台白名单并定期同步。
 - 每日任务只从云端读取，不能补回从未成功上传云端的记录。
-- 睡眠体积主要是 `sessions` 分段和原始健康数据，记录数不多；Neon 单年数据量在几十 MB 量级。
+- 运动详情可能含 GPS 轨迹，用户档案含出生日期等个人信息，数据库和服务器归档目录都按敏感数据保存。
+- 睡眠体积主要是 `sessions` 分段和原始健康数据，记录数不多；高频原始 key 每分钟一条，一年约百万行，Neon 配额仍可支撑多年。
 - `mifit` 会话可能过期，过期后日志会报导出失败，需要在手机重新扫码登录并替换服务器上的 `session.json`。
