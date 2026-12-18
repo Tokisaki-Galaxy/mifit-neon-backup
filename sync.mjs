@@ -597,8 +597,17 @@ async function upsertRawRows(sql, fallbackKey, rawRows) {
     if (!r || typeof r !== "object") continue;
     const ts = Number(r.time);
     if (!Number.isFinite(ts)) continue;
+    const key = typeof r.key === "string" && r.key ? r.key : fallbackKey;
+    if (
+      (key === "light_sensitivity_value" || key === "body_momentum") &&
+      r.value &&
+      typeof r.value === "object" &&
+      r.value[key] === 0
+    ) {
+      continue;
+    }
     rows.push({
-      key: typeof r.key === "string" && r.key ? r.key : fallbackKey,
+      key,
       time: Math.round(ts),
       sid: n(r.sid),
       update_time: bigint(r.update_time),

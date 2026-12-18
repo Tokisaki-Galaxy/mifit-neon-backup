@@ -44,6 +44,8 @@ RAW_KEYS = [
     "valid_stand",
     "intensity",
     "headset",
+    "light_sensitivity_value",
+    "body_momentum",
     "vitality",
     "training_load",
     "vo2_max",
@@ -115,6 +117,15 @@ def write_json(path: Path, data: dict) -> None:
         encoding="utf-8",
     )
     os.replace(tmp, path)
+
+
+# 两个高频内部指标平时全为 0，保留拉取能力但跳过 0 值行，出现非 0 时仍会归档和入库。
+ZERO_SKIP_KEYS = {"light_sensitivity_value", "body_momentum"}
+
+
+def is_zero_metric(row, key: str) -> bool:
+    value = row.get("value") if isinstance(row, dict) else None
+    return isinstance(value, dict) and value.get(key) == 0
 
 
 def payload(result) -> dict:
@@ -192,6 +203,8 @@ def main() -> int:
                 lambda k=key: client.raw_window(k, args.start, args.end),
             )
             data = payload(res)
+            if key in ZERO_SKIP_KEYS:
+                data["raw"] = [r for r in data["raw"] if not is_zero_metric(r, key)]
             rel = f"raw/{key}.json"
             write_json(out / rel, data)
             manifest["raw"][key] = {"file": rel, "rows": len(data["raw"])}

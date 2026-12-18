@@ -46,13 +46,13 @@ mifit-neon-backup
 | `mifit_workouts` | `start_epoch_s` | 运动摘要 |
 | `mifit_workout_detail` | `start_epoch_s` | 运动详情 JSON，含逐秒样本和 GPS 轨迹 |
 | `mifit_profile` | 单行 | 用户档案和每日目标，保留原始字段 |
-| `mifit_raw` | `key, time` | 原始健康 key 的完整行，含 `calories`、`valid_stand`、`intensity` 等 |
+| `mifit_raw` | `key, time` | 全部原始健康 key 的完整行，含 `light_sensitivity_value`、`body_momentum`、`calories`、`valid_stand` 等 |
 | `mifit_daily_report` | `key, tag, time` | 每日汇总接口原始行，含 `goal` 和心率区间等扩展字段 |
 | `mifit_sync_state` | 单行 | 最近同步时间、日期范围、写入行数、状态和错误 |
 
-各表字段与小米运动健康云端字段一一对应，空值存 `null`。`export.py` 通过 `mifit` SDK 一次拉取全部数据域、51 个原始 key、每日汇总和用户档案；本地 `archive/` 保存原始 JSON 快照。
+各表字段与小米运动健康云端字段一一对应，空值存 `null`。`export.py` 通过 `mifit` SDK 一次拉取全部数据域、53 个原始 key、每日汇总和用户档案；本地 `archive/` 保存原始 JSON 快照。
 
-`light_sensitivity_value` 和 `body_momentum` 是手环内部传感器和算法每分钟写入的原始值，当前账号全部为 0，小米运动健康 App 也不展示，已从默认同步中排除，避免每天多出约 2,880 行和 2 分钟拉取时间。
+`light_sensitivity_value` 和 `body_momentum` 是手环内部传感器和算法每分钟写入的原始值，小米运动健康 App 不展示，当前账号全部为 0。同步仍会拉取这两个 key，但跳过值为 0 的行，只有出现非 0 值时才写入本地归档和 `mifit_raw`。
 
 ## 服务器运维
 
