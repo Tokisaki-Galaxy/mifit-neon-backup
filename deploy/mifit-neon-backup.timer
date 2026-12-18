@@ -1,0 +1,11 @@
+# /etc/systemd/system/mifit-neon-backup.timer
+[Unit]
+Description=Daily Mi Fitness cloud export and Neon backup
+
+[Timer]
+OnCalendar=*-*-* 10:00:00
+Persistent=true
+Unit=mifit-neon-backup.service
+
+[Install]
+WantedBy=timers.target

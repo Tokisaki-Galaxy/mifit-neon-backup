@@ -1,0 +1,14 @@
+{
+  "name": "mifit-neon-backup",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "node sync.mjs",
+    "verify": "node sync.mjs --verify"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.0",
+    "https-proxy-agent": "^9.1.0"
+  }
+}
