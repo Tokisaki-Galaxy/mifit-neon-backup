@@ -598,13 +598,14 @@ async function upsertRawRows(sql, fallbackKey, rawRows) {
     const ts = Number(r.time);
     if (!Number.isFinite(ts)) continue;
     const key = typeof r.key === "string" && r.key ? r.key : fallbackKey;
-    if (
-      (key === "light_sensitivity_value" || key === "body_momentum") &&
-      r.value &&
-      typeof r.value === "object" &&
-      r.value[key] === 0
-    ) {
-      continue;
+    if (r.value && typeof r.value === "object" && !Array.isArray(r.value)) {
+      const nums = Object.entries(r.value).filter(
+        ([k, v]) =>
+          !k.toLowerCase().includes("time") &&
+          !k.toLowerCase().endsWith("timestamp") &&
+          typeof v === "number"
+      );
+      if (nums.length > 0 && nums.every(([, v]) => v === 0)) continue;
     }
     rows.push({
       key,

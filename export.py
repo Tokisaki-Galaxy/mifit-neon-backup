@@ -119,13 +119,20 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-# 两个高频内部指标平时全为 0，保留拉取能力但跳过 0 值行，出现非 0 时仍会归档和入库。
-ZERO_SKIP_KEYS = {"light_sensitivity_value", "body_momentum"}
-
-
-def is_zero_metric(row, key: str) -> bool:
+# 原始数据中所有非时间字段都为 0 的行视为占位数据，不归档也不入库；
+# 结构化日汇总表不应用这个规则，因为步数为 0、深睡为 0 这类值有实际含义。
+def is_all_zero_row(row) -> bool:
     value = row.get("value") if isinstance(row, dict) else None
-    return isinstance(value, dict) and value.get(key) == 0
+    if not isinstance(value, dict):
+        return False
+    nums = [
+        v
+        for k, v in value.items()
+        if not ("time" in k.lower() or k.lower().endswith("timestamp"))
+        and isinstance(v, (int, float))
+        and not isinstance(v, bool)
+    ]
+    return bool(nums) and all(v == 0 for v in nums)
 
 
 def payload(result) -> dict:
@@ -203,8 +210,7 @@ def main() -> int:
                 lambda k=key: client.raw_window(k, args.start, args.end),
             )
             data = payload(res)
-            if key in ZERO_SKIP_KEYS:
-                data["raw"] = [r for r in data["raw"] if not is_zero_metric(r, key)]
+            data["raw"] = [r for r in data["raw"] if not is_all_zero_row(r)]
             rel = f"raw/{key}.json"
             write_json(out / rel, data)
             manifest["raw"][key] = {"file": rel, "rows": len(data["raw"])}
