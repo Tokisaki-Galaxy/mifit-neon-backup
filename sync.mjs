@@ -500,6 +500,22 @@ function exportDomain(mifitBin, domain, from, to) {
   return data;
 }
 
+async function exportWithRetry(mifitBin, domain, from, to, attempts = 4) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return exportDomain(mifitBin, domain, from, to);
+    } catch (err) {
+      lastErr = err;
+      if (i === attempts - 1) break;
+      const wait = 1500 * 2 ** i;
+      log(`${domain} 导出失败，${wait}ms 后重试: ${err.message}`);
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  throw lastErr;
+}
+
 async function upsertDomain(sql, domain, records) {
   const spec = COLUMNS[domain];
   if (records.length === 0) return 0;
@@ -588,7 +604,7 @@ async function main() {
     const errors = [];
     for (const domain of DOMAINS) {
       try {
-        const data = exportDomain(mifitBin, domain, from, to);
+        const data = await exportWithRetry(mifitBin, domain, from, to);
         const count = await upsertDomain(sql, domain, data.records);
         totalRows += count;
         log(`${domain}: 导出 ${data.records.length} 条，写入 ${count} 条`);
