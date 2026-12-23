@@ -1069,6 +1069,7 @@ function loadConfig() {
     ),
     timeoutCritical: Number(env.MIFIT_TIMEOUT_CRITICAL_MS || 90000),
     timeoutOptional: Number(env.MIFIT_TIMEOUT_OPTIONAL_MS || 22000),
+    optionalCooldownMs: Number(env.MIFIT_OPTIONAL_COOLDOWN_HOURS || 72) * 3600 * 1000,
     archiveKeepDays: Number(env.MIFIT_ARCHIVE_KEEP_DAYS || 14),
     only,
   };
@@ -1373,7 +1374,25 @@ async function loadCoverage(sql) {
     for (const d of dayList(row.f, row.t)) set.add(d);
     priorCounts.set(`${row.key}|${row.f}|${row.t}`, Number(row.row_count || 0));
   }
-  return { daysByKey, priorCounts, windowCount: rows.length };
+  const stateRows = await withRetry(
+    () =>
+      sql.query(
+        `SELECT key, consecutive_failures, last_attempt_at
+         FROM mifit_sync_key_state WHERE last_status = 'failed'`,
+        []
+      ),
+    "读取熔断状态"
+  );
+  const keyStates = new Map();
+  for (const row of stateRows) {
+    const ts = row.last_attempt_at;
+    const attemptMs = ts instanceof Date ? ts.getTime() : ts ? Date.parse(String(ts)) : 0;
+    keyStates.set(row.key, {
+      consecutiveFailures: Number(row.consecutive_failures || 0),
+      lastAttemptAt: Number.isFinite(attemptMs) ? attemptMs : 0,
+    });
+  }
+  return { daysByKey, priorCounts, windowCount: rows.length, keyStates };
 }
 
 function fetchTask(cfg, item, outFile) {
@@ -1460,10 +1479,17 @@ async function recordFailure(sql, task, item, runId, durationMs, errMsg) {
 }
 
 async function executeItem(ctx, item, runDir) {
-  const { sql, cfg, runId, priorCounts, failedOptionalKeys } = ctx;
+  const { sql, cfg, runId, priorCounts, failedOptionalKeys, keyStates } = ctx;
   const task = item.task;
   const started = Date.now();
-  if (!task.critical && failedOptionalKeys.has(task.key)) {
+  const keyState = keyStates.get(task.key);
+  const coolingDown =
+    !task.critical &&
+    keyState &&
+    keyState.consecutiveFailures >= 3 &&
+    keyState.lastAttemptAt > 0 &&
+    Date.now() - keyState.lastAttemptAt < cfg.optionalCooldownMs;
+  if (!task.critical && (failedOptionalKeys.has(task.key) || coolingDown)) {
     const result = {
       key: task.key,
       kind: task.kind,
@@ -1474,9 +1500,11 @@ async function executeItem(ctx, item, runDir) {
       rows_processed: 0,
       rows_changed: 0,
       duration_ms: 0,
-      error: "同一 key 本轮前序窗口已失败，跳过剩余窗口",
+      error: coolingDown
+        ? `可选 key 连续失败 ${keyState.consecutiveFailures} 次，熔断冷却中`
+        : "同一 key 本轮前序窗口已失败，跳过剩余窗口",
     };
-    log(`[${task.key}] ${item.from}..${item.to} 跳过: 前序窗口已失败`);
+    log(`[${task.key}] ${item.from}..${item.to} 跳过: ${result.error}`);
     return result;
   }
   const outRel = path.join("tasks", `${task.slug}__${item.from}__${item.to}.json`);
@@ -1797,6 +1825,7 @@ async function main() {
       cfg,
       runId,
       priorCounts: coverage.priorCounts,
+      keyStates: coverage.keyStates,
       failedOptionalKeys: new Set(),
     };
     const results = [];
