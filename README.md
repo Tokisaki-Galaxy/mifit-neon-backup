@@ -38,6 +38,7 @@ mifit-neon-backup
 - 每周审计：`mifit-neon-audit.timer`，周日 03:30 强制重拉最近 35 天修复迟到和修订数据
 - 单任务拉取器：`export.py --task ...`，只拉一个域、一个原始 key、一个每日汇总 key 或档案
 - 数据库原子性：每个成功任务用一条带 CTE 的 SQL 同时 upsert 数据、写覆盖账本、写运行日志、更新 key 状态；任一步失败整条回滚
+- Neon 连接支持 `NEON_DIRECT=1` 直连，服务器上实测约 0.1 秒一次查询；小米云端请求继续走本地 mihomo 代理
 
 ## 同步策略
 

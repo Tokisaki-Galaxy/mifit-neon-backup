@@ -1044,6 +1044,7 @@ function loadConfig() {
   const only = onlyRaw
     ? onlyRaw.split(",").map((s) => s.trim()).filter(Boolean)
     : null;
+  if ((process.env.NEON_DIRECT || env.NEON_DIRECT) === "1") process.env.NEON_DIRECT = "1";
   return {
     databaseUrl,
     pythonBin,
@@ -1285,7 +1286,7 @@ function fetchTask(cfg, item, outFile) {
 
 async function recordFailure(sql, task, item, runId, durationMs, errMsg) {
   const params = [task.key, task.kind, task.critical, item.from, item.to, runId, durationMs, errMsg];
-  await withRetry(() => sql.query(buildFailureSql(), params), `记录失败 ${task.key}`, 3);
+  await withRetry(() => sql.query(buildFailureSql(), params), `记录失败 ${task.key}`, 5);
 }
 
 async function executeItem(ctx, item, runDir) {
@@ -1343,7 +1344,7 @@ async function executeItem(ctx, item, runDir) {
     const resp = await withRetry(
       () => sql.query(applySql, params),
       `提交 ${task.key} ${item.from}..${item.to}`,
-      4
+      6
     );
     const changed = Number(resp?.[0]?.changed ?? 0);
     log(
@@ -1419,20 +1420,27 @@ async function verify(sql) {
     "mifit_raw",
     "mifit_daily_report",
   ];
-  for (const table of tables) {
-    const r = (
-      await withRetry(() => sql.query(`SELECT count(*)::int AS n FROM ${table}`, []), `统计 ${table}`)
-    )[0];
-    log(`${table}: ${r.n} 行`);
-  }
+  const countsSql = tables
+    .map((t) => `SELECT '${t}' AS t, count(*)::int AS n FROM ${t}`)
+    .join(" UNION ALL ");
+  const counts = await withRetry(() => sql.query(countsSql, []), "统计各表行数");
+  for (const r of counts) log(`${r.t}: ${r.n} 行`);
   const state = (
     await withRetry(
-      () => sql.query("SELECT * FROM mifit_sync_state WHERE id = true", []),
+      () =>
+        sql.query(
+          `SELECT last_status, last_sync_at,
+                  to_char(last_from, 'YYYY-MM-DD') AS last_from,
+                  to_char(last_to, 'YYYY-MM-DD') AS last_to,
+                  rows_upserted, last_error
+           FROM mifit_sync_state WHERE id = true`,
+          []
+        ),
       "读取状态"
     )
   )[0];
   log(
-    `同步状态: ${state?.last_status ?? "无"} ${state?.last_sync_at ?? ""} 范围 ${state?.last_from ?? "-"}..${state?.last_to ?? "-"}`
+    `同步状态: ${state?.last_status ?? "无"} ${state?.last_sync_at ?? ""} 范围 ${state?.last_from ?? "-"}..${state?.last_to ?? "-"} 变化 ${state?.rows_upserted ?? 0} 行`
   );
   if (state?.last_error) log(`最近错误: ${String(state.last_error).slice(0, 300)}`);
 
@@ -1588,7 +1596,7 @@ async function main() {
     const keyCount = new Set(plan.map((p) => p.task.key)).size;
     const criticalTasks = plan.filter((p) => p.task.critical).length;
     if (PLAN) {
-      log(`计划: ${plan.length} 个窗口任务，${keyCount} 个 key，其中关键任务 ${criticalTasks} 个`);
+      log(`计划: ${plan.length} 个窗口任务，${keyCount} 个 key，其中关键任务 ${criticalTasks} 个`, true);
       for (const item of plan.slice(0, 200)) {
         log(
           `  ${item.task.critical ? "关键" : "可选"} ${item.task.key} ${item.from}..${item.to} 超时${item.timeoutMs}ms`
