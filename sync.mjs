@@ -368,7 +368,8 @@ const SCHEMA = [
      avg_spo2_pct double precision,
      min_spo2_pct double precision,
      max_spo2_pct double precision,
-     sessions jsonb NOT NULL DEFAULT '[]'::jsonb
+     sessions jsonb NOT NULL DEFAULT '[]'::jsonb,
+     source text NOT NULL DEFAULT 'daily_report'
    )`,
   `CREATE TABLE IF NOT EXISTS mifit_spo2 (
      epoch_s bigint PRIMARY KEY,
@@ -607,6 +608,7 @@ const COLUMNS = {
       ["min_spo2_pct", "float8"],
       ["max_spo2_pct", "float8"],
       ["sessions", "jsonb"],
+      ["source", "text"],
     ],
     map: (r) => ({
       date: n(r.date),
@@ -623,6 +625,7 @@ const COLUMNS = {
       min_spo2_pct: float(r.min_spo2_pct),
       max_spo2_pct: float(r.max_spo2_pct),
       sessions: Array.isArray(r.sessions) ? r.sessions : [],
+      source: "daily_report",
     }),
   },
   spo2: {
@@ -1163,10 +1166,177 @@ async function ensureSchema(sql) {
       "检查表结构"
     )
   )[0].ok;
-  if (has) return;
-  for (const stmt of SCHEMA) {
-    await withRetry(() => sql.query(stmt, []), "建表", 4);
+  if (!has) {
+    for (const stmt of SCHEMA) {
+      await withRetry(() => sql.query(stmt, []), "建表", 4);
+    }
   }
+  await withRetry(
+    () =>
+      sql.query(
+        "ALTER TABLE mifit_sleep ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'daily_report'",
+        []
+      ),
+    "迁移 mifit_sleep.source",
+    4
+  );
+}
+
+function deriveSleepRecords(rawRows) {
+  const stageMap = { 2: "deep", 3: "light", 4: "rem", 5: "awake" };
+  const offsetDefault = 28800;
+  const sessionsByDate = new Map();
+  const dedupe = new Map();
+  for (const r of rawRows) {
+    let v = r.value;
+    if (typeof v === "string") {
+      try {
+        v = JSON.parse(v);
+      } catch {
+        continue;
+      }
+    }
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const wake = Number(v.wake_up_time ?? r.time);
+    const bed = Number(v.bedtime ?? 0);
+    const duration = Number(v.duration ?? 0);
+    if (!Number.isFinite(wake) || !Number.isFinite(bed) || bed <= 0 || duration <= 0) continue;
+    const offsetS = Number.isFinite(Number(v.timezone)) && Number(v.timezone) > 0
+      ? Number(v.timezone) * 900
+      : offsetDefault;
+    const date = new Date((wake + offsetS) * 1000).toISOString().slice(0, 10);
+    const dkey = `${date}|${bed}`;
+    const prev = dedupe.get(dkey);
+    if (!prev || wake > prev.wake || (wake === prev.wake && duration > prev.duration)) {
+      dedupe.set(dkey, { date, bed, wake, duration, v, offsetS });
+    }
+  }
+  for (const s of dedupe.values()) {
+    const v = s.v;
+    const deep = Number(v.sleep_deep_duration ?? 0) || 0;
+    const light = Number(v.sleep_light_duration ?? 0) || 0;
+    const rem = Number(v.sleep_rem_duration ?? 0) || 0;
+    const awake = Number(v.sleep_awake_duration ?? 0) || 0;
+    const avgHr = Number(v.avg_hr);
+    const minHr = Number(v.min_hr);
+    const maxHr = Number(v.max_hr);
+    const avgSpo2 = Number(v.avg_spo2);
+    const stages = Array.isArray(v.items)
+      ? v.items
+          .filter((it) => it && Number.isFinite(Number(it.start_time)) && Number.isFinite(Number(it.end_time)))
+          .map((it) => ({
+            start_epoch_s: Math.round(Number(it.start_time)),
+            end_epoch_s: Math.round(Number(it.end_time)),
+            stage: stageMap[Number(it.state)] || "unknown",
+          }))
+      : [];
+    const session = {
+      start_epoch_s: Math.round(s.bed),
+      end_epoch_s: Math.round(s.wake),
+      utc_offset_s: s.offsetS,
+      asleep_min: s.duration,
+      deep_min: deep,
+      light_min: light,
+      rem_min: rem,
+      awake_min: awake,
+      avg_hr_bpm: avgHr > 0 ? avgHr : null,
+      min_hr_bpm: minHr > 0 ? minHr : null,
+      max_hr_bpm: maxHr > 0 ? maxHr : null,
+      avg_spo2_pct: avgSpo2 > 0 ? avgSpo2 : null,
+      stages,
+    };
+    if (!sessionsByDate.has(s.date)) sessionsByDate.set(s.date, []);
+    sessionsByDate.get(s.date).push(session);
+  }
+  const records = [];
+  for (const [date, sessions] of [...sessionsByDate.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    sessions.sort((a, b) => a.start_epoch_s - b.start_epoch_s);
+    const sum = (field) => sessions.reduce((acc, s) => acc + Number(s[field] || 0), 0);
+    const asleep = sum("asleep_min");
+    if (asleep <= 0) continue;
+    const hrSessions = sessions.filter((s) => s.avg_hr_bpm !== null && s.asleep_min > 0);
+    const hrWeight = hrSessions.reduce((acc, s) => acc + s.asleep_min, 0);
+    const avgHr = hrWeight > 0
+      ? hrSessions.reduce((acc, s) => acc + s.avg_hr_bpm * s.asleep_min, 0) / hrWeight
+      : null;
+    const mins = sessions.map((s) => s.min_hr_bpm).filter((x) => x !== null);
+    const maxs = sessions.map((s) => s.max_hr_bpm).filter((x) => x !== null);
+    const spo2s = sessions.map((s) => s.avg_spo2_pct).filter((x) => x !== null);
+    const epochS = Math.floor(new Date(`${date}T00:00:00+08:00`).getTime() / 1000);
+    records.push({
+      date,
+      epoch_s: epochS,
+      asleep_min: asleep,
+      deep_min: sum("deep_min"),
+      light_min: sum("light_min"),
+      rem_min: sum("rem_min"),
+      awake_min: sum("awake_min"),
+      avg_hr_bpm: avgHr,
+      min_hr_bpm: mins.length ? Math.min(...mins) : null,
+      max_hr_bpm: maxs.length ? Math.max(...maxs) : null,
+      avg_spo2_pct: spo2s.length ? spo2s.reduce((a, b) => a + b, 0) / spo2s.length : null,
+      min_spo2_pct: null,
+      max_spo2_pct: null,
+      sessions,
+    });
+  }
+  return records;
+}
+
+async function reconcileSleepFromRaw(sql) {
+  const rawRows = await withRetry(
+    () =>
+      sql.query(
+        `SELECT time, value FROM mifit_raw WHERE key = 'sleep' ORDER BY time`,
+        []
+      ),
+    "读取原始睡眠用于派生"
+  );
+  const records = deriveSleepRecords(rawRows);
+  if (records.length === 0) return { n: 0, dates: [] };
+  const query = `WITH changed AS (
+      INSERT INTO mifit_sleep
+        (date, epoch_s, asleep_min, deep_min, light_min, rem_min, awake_min,
+         avg_hr_bpm, min_hr_bpm, max_hr_bpm, avg_spo2_pct, min_spo2_pct, max_spo2_pct, sessions, source)
+      SELECT date, epoch_s, asleep_min, deep_min, light_min, rem_min, awake_min,
+             avg_hr_bpm, min_hr_bpm, max_hr_bpm, avg_spo2_pct, min_spo2_pct, max_spo2_pct, sessions, 'derived_raw'
+      FROM jsonb_to_recordset($1::jsonb) AS x(
+        date date, epoch_s bigint, asleep_min float8, deep_min float8, light_min float8,
+        rem_min float8, awake_min float8, avg_hr_bpm float8, min_hr_bpm float8, max_hr_bpm float8,
+        avg_spo2_pct float8, min_spo2_pct float8, max_spo2_pct float8, sessions jsonb
+      )
+      ON CONFLICT (date) DO UPDATE SET
+        epoch_s = EXCLUDED.epoch_s,
+        asleep_min = EXCLUDED.asleep_min,
+        deep_min = EXCLUDED.deep_min,
+        light_min = EXCLUDED.light_min,
+        rem_min = EXCLUDED.rem_min,
+        awake_min = EXCLUDED.awake_min,
+        avg_hr_bpm = EXCLUDED.avg_hr_bpm,
+        min_hr_bpm = EXCLUDED.min_hr_bpm,
+        max_hr_bpm = EXCLUDED.max_hr_bpm,
+        avg_spo2_pct = EXCLUDED.avg_spo2_pct,
+        min_spo2_pct = EXCLUDED.min_spo2_pct,
+        max_spo2_pct = EXCLUDED.max_spo2_pct,
+        sessions = EXCLUDED.sessions,
+        source = 'derived_raw'
+      WHERE mifit_sleep.source = 'derived_raw'
+      RETURNING date::text AS date
+    )
+    SELECT coalesce(array_agg(date ORDER BY date), ARRAY[]::text[]) AS dates,
+           count(*)::int AS n
+    FROM changed`;
+  const resp = await withRetry(
+    () => sql.query(query, [JSON.stringify(records)]),
+    "派生补齐 mifit_sleep",
+    6
+  );
+  const dates = Array.isArray(resp?.[0]?.dates)
+    ? resp[0].dates
+    : resp?.[0]?.dates
+      ? String(resp[0].dates).replace(/^\{|\}$/g, "").split(",").filter(Boolean)
+      : [];
+  return { n: records.length, changed: Number(resp?.[0]?.n ?? 0), dates };
 }
 
 async function upsertRegistry(sql) {
@@ -1643,6 +1813,17 @@ async function main() {
     const workers = Array.from({ length: Math.min(cfg.concurrency, plan.length) }, () => worker());
     await Promise.all(workers);
 
+    let sleepDerived = null;
+    try {
+      sleepDerived = await reconcileSleepFromRaw(sql);
+      log(
+        `[sleep派生] 从原始睡眠计算 ${sleepDerived.n} 天，补齐或更新 ${sleepDerived.changed} 天` +
+          `${sleepDerived.dates?.length ? ` ${sleepDerived.dates.join(",")}` : ""}`
+      );
+    } catch (err) {
+      log(`[sleep派生] 失败: ${redactError(err)}`, true);
+    }
+
     results.sort((a, b) => {
       const p = String(a.key).localeCompare(String(b.key));
       if (p !== 0) return p;
@@ -1698,6 +1879,7 @@ async function main() {
       failed_critical: criticalFailed.length,
       failed_optional: optionalFailed.length,
       skipped: skipped.length,
+      sleep_derived: sleepDerived,
       tasks_detail: results,
     };
     writeJsonAtomic(path.join(runDir, "manifest.json"), manifest);

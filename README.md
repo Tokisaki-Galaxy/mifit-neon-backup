@@ -59,7 +59,7 @@ mifit-neon-backup
 | `mifit_consumption_daily` | `date` | 静息消耗、活动消耗、摄入、总消耗 |
 | `mifit_heart_rate` | `epoch_s` | 分钟级心率采样，含 `kind` |
 | `mifit_heart_rate_daily` | `date` | 日均、最高、最低、静息心率 |
-| `mifit_sleep` | `date` | 睡眠汇总及 `sessions` 分段 JSON |
+| `mifit_sleep` | `date` | 睡眠汇总及 `sessions` 分段 JSON，`source` 区分每日汇总和原始派生 |
 | `mifit_spo2` | `epoch_s` | 血氧采样 |
 | `mifit_spo2_daily` | `date` | 血氧日均、最高、最低 |
 | `mifit_steps_daily` | `date` | 步数、距离、步数消耗 |
@@ -129,7 +129,8 @@ node sync.mjs --verify
 ## 注意事项
 
 - 手环本地健康数据约保留 7 天，超过期限且手机长期未同步会丢段；手机端小米运动健康需要保持后台白名单并定期同步。
-- 每日汇总接口可能落后原始数据数天，`mifit_sleep` 等汇总表以接口实际返回为准；原始睡眠在 `mifit_raw` 的 `sleep` 键中，后续可基于它回填或重建汇总。
+- 每日汇总接口可能落后原始数据数天。同步结束时会从 `mifit_raw` 的 `sleep` 键派生缺少的 `mifit_sleep` 行，`source = 'derived_raw'`；每日汇总接口将来返回同一天数据时自动替换为 `source = 'daily_report'` 的权威行
+- 派生睡眠会按醒来日期合并主睡眠和午睡，同一入睡时间的重复记录保留覆盖时间更长的一条。
 - 可选 key 使用更短超时和单次尝试，连续失败不会阻塞关键 key；最近状态可在 `mifit_sync_key_state` 和 `--verify` 中查看。
 - 运动详情可能含 GPS 轨迹，用户档案含出生日期等个人信息，数据库和服务器归档目录都按敏感数据保存。
 - `mifit` 会话可能过期，过期后日志会报导出失败，需要在手机重新扫码登录并替换服务器上的 `session.json`。
