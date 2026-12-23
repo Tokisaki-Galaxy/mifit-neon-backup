@@ -1,0 +1,11 @@
+# /etc/systemd/system/mifit-neon-audit.timer
+[Unit]
+Description=Weekly Mi Fitness cloud deep audit and Neon repair
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+Unit=mifit-neon-audit.service
+
+[Install]
+WantedBy=timers.target

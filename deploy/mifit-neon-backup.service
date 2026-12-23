@@ -11,9 +11,12 @@ Group=ubuntu
 WorkingDirectory=/home/ubuntu/mifit-neon-backup
 Environment=MIFIT_PYTHON=/home/ubuntu/mifit-venv/bin/python
 Environment=MIFIT_DELAY=0.2
+Environment=MIFIT_DAYS=10
+Environment=MIFIT_CONCURRENCY=3
+Environment=MIFIT_ARCHIVE_KEEP_DAYS=14
 Environment=HTTPS_PROXY=http://127.0.0.1:7890
 Environment=HTTP_PROXY=http://127.0.0.1:7890
 ExecStart=/home/ubuntu/.nvm/versions/node/v26.12.1/bin/node sync.mjs --quiet
-TimeoutStartSec=1800
+TimeoutStartSec=3600
 StandardOutput=journal
 StandardError=journal

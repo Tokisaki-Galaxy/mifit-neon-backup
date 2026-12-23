@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""从小米运动健康云端一次性导出所有可用数据到本地 JSON 目录。"""
+"""从小米运动健康云端拉取单个任务的数据并写入一个暂存 JSON 文件。
+
+任务格式：
+  domain:<域>                 结构化域
+  raw:<key>                   原始健康 key
+  daily:<key>:<tag>           每日汇总
+  profile                     用户档案
+
+一次只做一件事，失败即非零退出；由 sync.mjs 负责超时隔离、归档和事务写入。
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -13,7 +23,7 @@ from pathlib import Path
 from mifit import MiFit
 from mifit.jsonsafe import json_ready
 
-NORMALIZED_DOMAINS = [
+NORMALIZED_DOMAINS = {
     "activity_daily",
     "consumption",
     "heart_rate",
@@ -26,83 +36,16 @@ NORMALIZED_DOMAINS = [
     "weight",
     "workouts",
     "workout_detail",
-]
+}
 
-# 数据域目录中的全部原始健康 key，没有数据的 key 会返回空列表。
-RAW_KEYS = [
-    "heart_rate",
-    "spo2",
-    "sleep",
-    "weight",
-    "steps",
-    "resting_heart_rate",
-    "single_heart_rate",
-    "single_spo2",
-    "stress",
-    "single_stress",
-    "calories",
-    "valid_stand",
-    "intensity",
-    "headset",
-    "light_sensitivity_value",
-    "body_momentum",
-    "vitality",
-    "training_load",
-    "vo2_max",
-    "dynamic",
-    "high_heart_rate",
-    "grade_prediction",
-    "running_ability_index",
-    "energy",
-    "high_stress",
-    "pai",
-    "abnormal_heart_beat",
-    "abnormal_heart_rate",
-    "low_heart_rate",
-    "single_temperature",
-    "temperature_characteristic",
-    "temperature_trend",
-    "physical_fitness_status",
-    "lactate_threshold",
-    "noise",
-    "goal",
-    "blood_pressure",
-    "blood_sugar",
-    "single_blood_sugar",
-    "mc_blood_pressure",
-    "mc_ecg",
-    "menstruation",
-    "menstrual_symptoms",
-    "max_heart_rate",
-    "min_heart_rate",
-    "max_spo2",
-    "min_spo2",
-    "low_spo2",
-    "watch_daytime_sleep",
-    "watch_night_sleep",
-    "unknown",
-    "data_collector",
-    "passion_cheer",
-]
+_QUERY_RE = re.compile(r"([?&](?:data|rc4_hash__|signature|_nonce|next_key)=)[^\s)'\"]+")
 
-DAILY_REPORT_KEYS = [
-    "steps",
-    "calories",
-    "sleep",
-    "heart_rate",
-    "stress",
-    "spo2",
-    "intensity",
-    "valid_stand",
-    "vo2_max",
-    "blood_pressure",
-    "energy",
-    "pai",
-    "blood_sugar",
-    "headset",
-    "weight",
-    "menstruation",
-]
+
+def sanitize_error(exc: BaseException) -> str:
+    text = str(exc)
+    text = _QUERY_RE.sub(r"\1[redacted]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return f"{type(exc).__name__}: {text[:500]}"
 
 
 def log(msg: str) -> None:
@@ -140,23 +83,57 @@ def payload(result) -> dict:
     return {"records": ready.records, "raw": ready.raw, "notes": ready.notes}
 
 
-def with_retry(label: str, fn, attempts: int = 4):
+def with_retry(label: str, fn, attempts: int):
     last = None
-    for i in range(attempts):
+    for i in range(max(1, attempts)):
         try:
             return fn()
-        except Exception as exc:  # noqa: BLE001 - 单域失败不影响其他域
+        except Exception as exc:  # noqa: BLE001
             last = exc
             if i == attempts - 1:
                 break
             wait = 1.5 * 2**i
-            log(f"{label} 失败，{wait:.1f}s 后重试: {type(exc).__name__}: {exc}")
+            log(f"{label} 失败，{wait:.1f}s 后重试: {sanitize_error(exc)}")
             time.sleep(wait)
     raise last
 
 
+def fetch_task(client: MiFit, task: str, start: str, end: str, attempts: int) -> dict:
+    parts = task.split(":")
+    kind = parts[0]
+    if kind == "domain":
+        if len(parts) != 2 or parts[1] not in NORMALIZED_DOMAINS:
+            raise ValueError(f"未知 domain 任务: {task}")
+        domain = parts[1]
+        res = with_retry(task, lambda: getattr(client, domain)(start, end), attempts)
+        return payload(res)
+    if kind == "raw":
+        if len(parts) != 2 or not parts[1]:
+            raise ValueError(f"未知 raw 任务: {task}")
+        key = parts[1]
+        res = with_retry(task, lambda: client.raw_window(key, start, end), attempts)
+        data = payload(res)
+        data["raw"] = [r for r in data["raw"] if not is_all_zero_row(r)]
+        return data
+    if kind == "daily":
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            raise ValueError(f"未知 daily 任务: {task}")
+        key, tag = parts[1], parts[2]
+        res = with_retry(
+            task,
+            lambda: client.daily_report(key, start, end, tag=tag),
+            attempts,
+        )
+        return payload(res)
+    if kind == "profile":
+        res = with_retry(task, client.profile, attempts)
+        return payload(res)
+    raise ValueError(f"未知任务类型: {task}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--task", required=True)
     parser.add_argument("--from", dest="start", required=True)
     parser.add_argument("--to", dest="end", required=True)
     parser.add_argument("--out", required=True)
@@ -165,99 +142,34 @@ def main() -> int:
         type=float,
         default=float(os.environ.get("MIFIT_DELAY", "0.2")),
     )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=float(os.environ.get("MIFIT_REQUEST_TIMEOUT", "15")),
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=int(os.environ.get("MIFIT_RETRIES", "2")),
+    )
     args = parser.parse_args()
 
-    out = Path(args.out)
-    manifest = {
-        "from": args.start,
-        "to": args.end,
-        "domains": {},
-        "raw": {},
-        "daily": {},
-        "profile": None,
-        "errors": [],
-    }
     client = MiFit()
-    client._transport._delay_s = max(0.0, args.delay)
-
-    def fail(label: str, exc: Exception) -> None:
-        msg = f"{label}: {type(exc).__name__}: {exc}"
-        manifest["errors"].append(msg)
-        log(msg)
-
-    try:
-        for domain in NORMALIZED_DOMAINS:
-            try:
-                res = with_retry(domain, lambda d=domain: getattr(client, d)(args.start, args.end))
-                data = payload(res)
-                rel = f"domains/{domain}.json"
-                write_json(out / rel, data)
-                manifest["domains"][domain] = {
-                    "file": rel,
-                    "records": len(data["records"]),
-                    "raw": len(data["raw"]),
-                }
-                log(f"{domain}: {len(data['records'])} 条")
-            except Exception as exc:  # noqa: BLE001
-                fail(domain, exc)
-    except Exception as exc:  # noqa: BLE001
-        fail("domains", exc)
-
-    for key in RAW_KEYS:
-        try:
-            res = with_retry(
-                f"raw:{key}",
-                lambda k=key: client.raw_window(k, args.start, args.end),
-            )
-            data = payload(res)
-            data["raw"] = [r for r in data["raw"] if not is_all_zero_row(r)]
-            rel = f"raw/{key}.json"
-            write_json(out / rel, data)
-            manifest["raw"][key] = {"file": rel, "rows": len(data["raw"])}
-            if data["raw"]:
-                log(f"raw {key}: {len(data['raw'])} 行")
-        except Exception as exc:  # noqa: BLE001
-            fail(f"raw:{key}", exc)
-
-    daily_items = [(k, "daily_report") for k in DAILY_REPORT_KEYS] + [
-        ("goal", "daily_fitness")
-    ]
-    for key, tag in daily_items:
-        try:
-            res = with_retry(
-                f"daily:{key}:{tag}",
-                lambda k=key, t=tag: client.daily_report(k, args.start, args.end, tag=t),
-            )
-            data = payload(res)
-            rel = f"daily/{key}__{tag}.json"
-            write_json(out / rel, data)
-            manifest["daily"][f"{key}__{tag}"] = {
-                "file": rel,
-                "key": key,
-                "tag": tag,
-                "rows": len(data["raw"]),
-            }
-            if data["raw"]:
-                log(f"daily {key}/{tag}: {len(data['raw'])} 行")
-        except Exception as exc:  # noqa: BLE001
-            fail(f"daily:{key}:{tag}", exc)
+    transport = client._transport
+    if hasattr(transport, "_delay_s"):
+        transport._delay_s = max(0.0, args.delay)
+    if hasattr(transport, "_timeout_s"):
+        transport._timeout_s = max(1.0, args.request_timeout)
 
     try:
-        res = with_retry("profile", client.profile)
-        data = payload(res)
-        rel = "profile.json"
-        write_json(out / rel, data)
-        manifest["profile"] = {
-            "file": rel,
-            "records": len(data["records"]),
-            "raw": len(data["raw"]),
-        }
-        log(f"profile: {len(data['records'])} 条")
+        data = fetch_task(client, args.task, args.start, args.end, args.retries)
+        write_json(Path(args.out), data)
+        rows = len(data.get("raw") or []) or len(data.get("records") or [])
+        log(f"{args.task} 完成: {rows} 行")
+        return 0
     except Exception as exc:  # noqa: BLE001
-        fail("profile", exc)
-
-    write_json(out / "manifest.json", manifest)
-    return 0
+        log(f"{args.task} 失败: {sanitize_error(exc)}")
+        return 1
 
 
 if __name__ == "__main__":

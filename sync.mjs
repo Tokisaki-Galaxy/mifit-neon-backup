@@ -1,17 +1,24 @@
 #!/usr/bin/env node
 /**
- * 小米运动健康云端数据 -> 本地 JSON 归档 + Neon Postgres
+ * 小米运动健康云端数据 -> 不可变运行归档 + Neon Postgres
+ *
+ * 每个 key、每个日期窗口都是独立任务：单独超时、单独拉取到暂存文件、
+ * 校验后在一个数据库语句里完成数据 upsert、覆盖账本、运行日志和 key 状态更新。
  *
  * 用法:
- *   node sync.mjs               滚动导出最近 7 天并写入 Neon
- *   node sync.mjs --verify      查看 Neon 各表行数与日期范围
- *   node sync.mjs --days 30     覆盖默认滚动天数
- *   node sync.mjs --from 2026-12-15 --to 2026-12-18
+ *   node sync.mjs                         增量同步：尾部窗口 + 覆盖缺口
+ *   node sync.mjs --audit                 强制重拉最近 35 天做深度审计
+ *   node sync.mjs --from 2026-12-15 --to 2026-12-18   显式范围回填
+ *   node sync.mjs --verify                查看表行数、覆盖缺口和最近失败
+ *   node sync.mjs --plan                  只输出计划任务，不拉取
+ *   node sync.mjs --days 10               尾部回看天数
+ *   node sync.mjs --only raw:sleep,domain:sleep  只跑指定 key 或前缀
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createClient } from "./lib/neon-http.mjs";
 
@@ -19,12 +26,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOG_DIR = path.join(__dirname, "logs");
 const LOG_FILE = path.join(LOG_DIR, "sync.log");
 const ARCHIVE_DIR = path.join(__dirname, "archive");
+const RUNS_DIR = path.join(ARCHIVE_DIR, "runs");
 const LOCK_FILE = path.join(__dirname, "sync.lock");
 const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_EPOCH = "2026-12-15";
 
 const args = process.argv.slice(2);
 const VERIFY = args.includes("--verify");
 const QUIET = args.includes("--quiet");
+const PLAN = args.includes("--plan");
+const AUDIT = args.includes("--audit");
+const HELP = args.includes("--help") || args.includes("-h");
 const argValue = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
@@ -32,6 +44,14 @@ const argValue = (name) => {
 
 fs.mkdirSync(LOG_DIR, { recursive: true });
 fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+fs.mkdirSync(RUNS_DIR, { recursive: true });
+
+const QUERY_RE = /([?&](?:data|rc4_hash__|signature|_nonce|next_key)=)[^\s)'"]+/g;
+
+function redactError(err) {
+  const text = String(err?.message ?? err ?? "");
+  return text.replace(QUERY_RE, "$1[redacted]").replace(/\s+/g, " ").trim().slice(0, 1000);
+}
 
 function rotateLog() {
   try {
@@ -76,6 +96,26 @@ function shanghaiDate(daysAgo = 0) {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
+function addDays(dateStr, n) {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function dayList(from, to) {
+  const out = [];
+  let guard = 0;
+  for (let d = from; d <= to && guard < 10000; d = addDays(d, 1), guard++) out.push(d);
+  return out;
+}
+
+function writeJsonAtomic(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+  fs.renameSync(tmp, file);
+}
+
 function acquireLock() {
   try {
     const st = fs.statSync(LOCK_FILE);
@@ -101,7 +141,7 @@ function releaseLock() {
   }
 }
 
-async function withRetry(fn, label, attempts = 8) {
+async function withRetry(fn, label, attempts = 4) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     try {
@@ -110,12 +150,180 @@ async function withRetry(fn, label, attempts = 8) {
       lastErr = err;
       if (i === attempts - 1) break;
       const wait = Math.min(5000, 500 * 2 ** i);
-      log(`${label} 失败，${wait}ms 后重试: ${err.message}`);
+      log(`${label} 失败，${wait}ms 后重试: ${redactError(err)}`);
       await new Promise((r) => setTimeout(r, wait));
     }
   }
   throw lastErr;
 }
+
+const NORMALIZED_DOMAINS = [
+  "activity_daily",
+  "consumption",
+  "heart_rate",
+  "heart_rate_daily",
+  "sleep",
+  "spo2",
+  "spo2_daily",
+  "steps",
+  "stress_daily",
+  "weight",
+  "workouts",
+  "workout_detail",
+];
+
+const RAW_KEYS = [
+  "heart_rate",
+  "spo2",
+  "sleep",
+  "weight",
+  "steps",
+  "resting_heart_rate",
+  "single_heart_rate",
+  "single_spo2",
+  "stress",
+  "single_stress",
+  "calories",
+  "valid_stand",
+  "intensity",
+  "headset",
+  "light_sensitivity_value",
+  "body_momentum",
+  "vitality",
+  "training_load",
+  "vo2_max",
+  "dynamic",
+  "high_heart_rate",
+  "grade_prediction",
+  "running_ability_index",
+  "energy",
+  "high_stress",
+  "pai",
+  "abnormal_heart_beat",
+  "abnormal_heart_rate",
+  "low_heart_rate",
+  "single_temperature",
+  "temperature_characteristic",
+  "temperature_trend",
+  "physical_fitness_status",
+  "lactate_threshold",
+  "noise",
+  "goal",
+  "blood_pressure",
+  "blood_sugar",
+  "single_blood_sugar",
+  "mc_blood_pressure",
+  "mc_ecg",
+  "menstruation",
+  "menstrual_symptoms",
+  "max_heart_rate",
+  "min_heart_rate",
+  "max_spo2",
+  "min_spo2",
+  "low_spo2",
+  "watch_daytime_sleep",
+  "watch_night_sleep",
+  "unknown",
+  "data_collector",
+  "passion_cheer",
+];
+
+const DAILY_REPORT_KEYS = [
+  "steps",
+  "calories",
+  "sleep",
+  "heart_rate",
+  "stress",
+  "spo2",
+  "intensity",
+  "valid_stand",
+  "vo2_max",
+  "blood_pressure",
+  "energy",
+  "pai",
+  "blood_sugar",
+  "headset",
+  "weight",
+  "menstruation",
+];
+
+const CORE_RAW_KEYS = new Set([
+  "heart_rate",
+  "spo2",
+  "sleep",
+  "weight",
+  "steps",
+  "resting_heart_rate",
+  "single_heart_rate",
+  "single_spo2",
+  "stress",
+  "single_stress",
+  "calories",
+  "valid_stand",
+  "intensity",
+  "vitality",
+  "training_load",
+]);
+
+const CORE_DAILY_KEYS = new Set([
+  "sleep",
+  "steps",
+  "calories",
+  "heart_rate",
+  "stress",
+  "spo2",
+  "intensity",
+  "valid_stand",
+]);
+
+function slugFor(key) {
+  return key.replace(/[^A-Za-z0-9_.-]+/g, "__");
+}
+
+const TASKS = [];
+for (const domain of NORMALIZED_DOMAINS) {
+  TASKS.push({
+    key: `domain:${domain}`,
+    kind: "domain",
+    domain,
+    critical: true,
+    priority: 0,
+  });
+}
+for (const key of RAW_KEYS) {
+  TASKS.push({
+    key: `raw:${key}`,
+    kind: "raw",
+    rawKey: key,
+    critical: CORE_RAW_KEYS.has(key),
+    priority: CORE_RAW_KEYS.has(key) ? 1 : 3,
+  });
+}
+for (const key of DAILY_REPORT_KEYS) {
+  TASKS.push({
+    key: `daily:${key}:daily_report`,
+    kind: "daily",
+    dailyKey: key,
+    dailyTag: "daily_report",
+    critical: CORE_DAILY_KEYS.has(key),
+    priority: CORE_DAILY_KEYS.has(key) ? 2 : 3,
+  });
+}
+TASKS.push({
+  key: "daily:goal:daily_fitness",
+  kind: "daily",
+  dailyKey: "goal",
+  dailyTag: "daily_fitness",
+  critical: true,
+  priority: 2,
+});
+TASKS.push({
+  key: "profile",
+  kind: "profile",
+  critical: false,
+  priority: 4,
+});
+for (const t of TASKS) t.slug = slugFor(t.key);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS mifit_activity_daily (
@@ -252,6 +460,55 @@ const SCHEMA = [
      last_error text
    )`,
   `INSERT INTO mifit_sync_state (id) VALUES (true) ON CONFLICT (id) DO NOTHING`,
+  `CREATE TABLE IF NOT EXISTS mifit_sync_key (
+     key text PRIMARY KEY,
+     kind text NOT NULL,
+     critical boolean NOT NULL DEFAULT true,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE TABLE IF NOT EXISTS mifit_sync_window (
+     key text NOT NULL,
+     window_from date NOT NULL,
+     window_to date NOT NULL,
+     state text NOT NULL,
+     run_id text NOT NULL,
+     row_count integer NOT NULL DEFAULT 0,
+     changed_count integer NOT NULL DEFAULT 0,
+     digest text,
+     fetched_at timestamptz NOT NULL DEFAULT now(),
+     duration_ms integer,
+     error text,
+     PRIMARY KEY (key, window_from, window_to)
+   )`,
+  `CREATE INDEX IF NOT EXISTS mifit_sync_window_key_idx ON mifit_sync_window (key)`,
+  `CREATE TABLE IF NOT EXISTS mifit_sync_task_log (
+     id bigserial PRIMARY KEY,
+     run_id text NOT NULL,
+     key text NOT NULL,
+     kind text NOT NULL,
+     critical boolean NOT NULL,
+     window_from date NOT NULL,
+     window_to date NOT NULL,
+     status text NOT NULL,
+     rows_processed integer NOT NULL DEFAULT 0,
+     rows_changed integer NOT NULL DEFAULT 0,
+     duration_ms integer,
+     error text,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS mifit_sync_task_log_run_idx ON mifit_sync_task_log (run_id)`,
+  `CREATE INDEX IF NOT EXISTS mifit_sync_task_log_key_time_idx ON mifit_sync_task_log (key, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS mifit_sync_key_state (
+     key text PRIMARY KEY,
+     last_attempt_at timestamptz,
+     last_success_at timestamptz,
+     last_status text,
+     last_error text,
+     last_rows integer NOT NULL DEFAULT 0,
+     last_changed integer NOT NULL DEFAULT 0,
+     consecutive_failures integer NOT NULL DEFAULT 0,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
 ];
 
 const n = (v) => (v === undefined ? null : v);
@@ -490,179 +747,668 @@ const COLUMNS = {
   },
 };
 
-function runExport(pythonBin, from, to, delay) {
-  const res = spawnSync(
-    pythonBin,
-    [
-      path.join(__dirname, "export.py"),
-      "--from",
-      from,
-      "--to",
-      to,
-      "--out",
-      ARCHIVE_DIR,
-    ],
-    {
-      encoding: "utf8",
-      timeout: 750000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, MIFIT_DELAY: String(delay) },
-    }
+const RAW_COLS = [
+  ["key", "text"],
+  ["time", "bigint"],
+  ["sid", "text"],
+  ["update_time", "bigint"],
+  ["zone_name", "text"],
+  ["zone_offset", "int"],
+  ["value", "jsonb"],
+];
+
+const DAILY_COLS = [
+  ["key", "text"],
+  ["tag", "text"],
+  ["time", "bigint"],
+  ["value", "jsonb"],
+  ["raw", "jsonb"],
+];
+
+function isAllZeroValue(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const nums = Object.entries(value).filter(
+    ([k, v]) =>
+      !k.toLowerCase().includes("time") &&
+      !k.toLowerCase().endsWith("timestamp") &&
+      typeof v === "number"
   );
-  if (res.stdout) {
-    for (const line of res.stdout.trim().split(/\r?\n/)) if (line) log(line);
-  }
-  if (res.stderr) {
-    for (const line of res.stderr.trim().split(/\r?\n/)) if (line) log(line);
-  }
-  if (res.error) throw new Error(`export.py 启动失败: ${res.error.message}`);
-  if (res.status !== 0) throw new Error(`export.py 退出码 ${res.status}`);
-  return JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, "manifest.json"), "utf8"));
+  return nums.length > 0 && nums.every(([, v]) => v === 0);
 }
 
-async function upsertRows(sql, table, key, cols, rows, label) {
-  if (rows.length === 0) return 0;
-  const names = cols.map((c) => c[0]);
-  const typeList = cols.map((c) => `${c[0]} ${c[1]}`).join(", ");
-  const updates = names
-    .filter((c) => c !== key)
-    .map((c) => `${c} = EXCLUDED.${c}`)
-    .join(", ");
-  const query = `INSERT INTO ${table} (${names.join(", ")})
-    SELECT ${names.join(", ")} FROM jsonb_to_recordset($1::jsonb) AS x(${typeList})
-    ON CONFLICT (${key}) DO UPDATE SET ${updates}`;
-  const BATCH = 2000;
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const chunk = rows.slice(i, i + BATCH);
-    await withRetry(
-      () => sql.query(query, [JSON.stringify(chunk)]),
-      `写入 ${table} ${i + 1}-${i + chunk.length}`
+function dedupeRows(rows, keyFn, preferLarger = false) {
+  const map = new Map();
+  for (const row of rows) {
+    const k = keyFn(row);
+    if (!preferLarger) {
+      map.set(k, row);
+      continue;
+    }
+    const prev = map.get(k);
+    const size = JSON.stringify(row.value ?? "").length;
+    const prevSize = prev ? JSON.stringify(prev.value ?? "").length : -1;
+    if (!prev || size >= prevSize) map.set(k, row);
+  }
+  return [...map.values()];
+}
+
+function validatePayload(task, data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("暂存文件不是 JSON 对象");
+  }
+  if (task.kind === "domain") {
+    if (!Array.isArray(data.records)) throw new Error("域结果缺少 records 数组");
+    return;
+  }
+  if (!Array.isArray(data.raw)) throw new Error("结果缺少 raw 数组");
+}
+
+function prepareRows(task, data) {
+  if (task.kind === "domain") {
+    if (task.domain === "workout_detail") {
+      const rows = dedupeRows(
+        (data.records || [])
+          .map((r) => {
+            const w = r && typeof r.workout === "object" && r.workout ? r.workout : {};
+            return {
+              start_epoch_s: bigint(w.start_epoch_s),
+              end_epoch_s: bigint(w.end_epoch_s),
+              sport: n(w.sport),
+              data: r,
+            };
+          })
+          .filter((r) => r.start_epoch_s !== null),
+        (r) => String(r.start_epoch_s)
+      );
+      return {
+        profile: false,
+        rows,
+        table: "mifit_workout_detail",
+        keyColumns: ["start_epoch_s"],
+        cols: [
+          ["start_epoch_s", "bigint"],
+          ["end_epoch_s", "bigint"],
+          ["sport", "text"],
+          ["data", "jsonb"],
+        ],
+      };
+    }
+    const spec = COLUMNS[task.domain];
+    if (!spec) throw new Error(`没有字段映射: ${task.domain}`);
+    const rows = dedupeRows(
+      (data.records || []).map(spec.map).filter((r) => r[spec.key] !== null),
+      (r) => String(r[spec.key])
+    );
+    return { profile: false, rows, table: spec.table, keyColumns: [spec.key], cols: spec.cols };
+  }
+  if (task.kind === "raw") {
+    const rows = [];
+    for (const r of data.raw || []) {
+      if (!r || typeof r !== "object") continue;
+      const ts = Number(r.time);
+      if (!Number.isFinite(ts)) continue;
+      const key = typeof r.key === "string" && r.key ? r.key : task.rawKey;
+      if (isAllZeroValue(r.value)) continue;
+      rows.push({
+        key,
+        time: Math.round(ts),
+        sid: n(r.sid),
+        update_time: bigint(r.update_time),
+        zone_name: n(r.zone_name),
+        zone_offset: int(r.zone_offset),
+        value: r.value === undefined ? null : r.value,
+      });
+    }
+    return {
+      profile: false,
+      rows: dedupeRows(rows, (r) => `${r.key}\u0000${r.time}`, true),
+      table: "mifit_raw",
+      keyColumns: ["key", "time"],
+      cols: RAW_COLS,
+    };
+  }
+  if (task.kind === "daily") {
+    const rows = [];
+    for (const r of data.raw || []) {
+      if (!r || typeof r !== "object") continue;
+      const ts = Number(r.time);
+      if (!Number.isFinite(ts)) continue;
+      rows.push({
+        key: typeof r.key === "string" && r.key ? r.key : task.dailyKey,
+        tag: typeof r.tag === "string" && r.tag ? r.tag : task.dailyTag,
+        time: Math.round(ts),
+        value: r.value === undefined ? null : r.value,
+        raw: r,
+      });
+    }
+    return {
+      profile: false,
+      rows: dedupeRows(rows, (r) => `${r.key}\u0000${r.tag}\u0000${r.time}`),
+      table: "mifit_daily_report",
+      keyColumns: ["key", "tag", "time"],
+      cols: DAILY_COLS,
+    };
+  }
+  if (task.kind === "profile") {
+    return {
+      profile: true,
+      rows: [
+        {
+          records: Array.isArray(data.records) ? data.records : [],
+          raw: Array.isArray(data.raw) ? data.raw : [],
+        },
+      ],
+      table: "mifit_profile",
+      keyColumns: ["id"],
+      cols: [
+        ["records", "jsonb"],
+        ["raw", "jsonb"],
+      ],
+    };
+  }
+  throw new Error(`未知任务类型: ${task.kind}`);
+}
+
+function buildApplySql(task, prepared) {
+  const { rows, table, cols, keyColumns, profile } = prepared;
+  let changedSql;
+  if (profile) {
+    changedSql = `INSERT INTO mifit_profile (id, fetched_at, records, raw)
+      SELECT true, now(), records, raw
+      FROM jsonb_to_recordset($1::jsonb) AS x(records jsonb, raw jsonb)
+      ON CONFLICT (id) DO UPDATE SET
+        fetched_at = now(), records = EXCLUDED.records, raw = EXCLUDED.raw
+      WHERE mifit_profile.records IS DISTINCT FROM EXCLUDED.records
+         OR mifit_profile.raw IS DISTINCT FROM EXCLUDED.raw
+      RETURNING 1`;
+  } else {
+    const names = cols.map((c) => c[0]);
+    const typeList = cols.map((c) => `${c[0]} ${c[1]}`).join(", ");
+    const updateCols = cols.filter((c) => !keyColumns.includes(c[0]));
+    const updates = updateCols.map((c) => `${c[0]} = EXCLUDED.${c[0]}`).join(", ");
+    const diff = updateCols
+      .map((c) => `${table}.${c[0]} IS DISTINCT FROM EXCLUDED.${c[0]}`)
+      .join(" OR ");
+    changedSql = `INSERT INTO ${table} (${names.join(", ")})
+      SELECT ${names.join(", ")}
+      FROM jsonb_to_recordset($1::jsonb) AS x(${typeList})
+      ON CONFLICT (${keyColumns.join(", ")}) DO UPDATE SET ${updates}
+      WHERE ${diff}
+      RETURNING 1`;
+  }
+
+  return `WITH changed AS (
+      ${changedSql}
+    ),
+    w AS (
+      INSERT INTO mifit_sync_window
+        (key, window_from, window_to, state, run_id, row_count, changed_count, digest, fetched_at, duration_ms, error)
+      VALUES ($2, $5::date, $6::date, 'clean', $7, $8, (SELECT count(*) FROM changed), $9, now(), $10, NULL)
+      ON CONFLICT (key, window_from, window_to) DO UPDATE SET
+        state = 'clean',
+        run_id = EXCLUDED.run_id,
+        row_count = EXCLUDED.row_count,
+        changed_count = EXCLUDED.changed_count,
+        digest = EXCLUDED.digest,
+        fetched_at = now(),
+        duration_ms = EXCLUDED.duration_ms,
+        error = NULL
+      RETURNING 1
+    ),
+    l AS (
+      INSERT INTO mifit_sync_task_log
+        (run_id, key, kind, critical, window_from, window_to, status, rows_processed, rows_changed, duration_ms)
+      VALUES ($7, $2, $3, $4, $5::date, $6::date, 'success', $8, (SELECT count(*) FROM changed), $10)
+      RETURNING 1
+    ),
+    s AS (
+      INSERT INTO mifit_sync_key_state
+        (key, last_attempt_at, last_success_at, last_status, last_error, last_rows, last_changed, consecutive_failures, updated_at)
+      VALUES ($2, now(), now(), 'success', NULL, $8, (SELECT count(*) FROM changed), 0, now())
+      ON CONFLICT (key) DO UPDATE SET
+        last_attempt_at = now(),
+        last_success_at = now(),
+        last_status = 'success',
+        last_error = NULL,
+        last_rows = EXCLUDED.last_rows,
+        last_changed = EXCLUDED.last_changed,
+        consecutive_failures = 0,
+        updated_at = now()
+      RETURNING 1
+    )
+    SELECT (SELECT count(*)::int FROM changed) AS changed,
+           (SELECT count(*)::int FROM w) AS windows,
+           (SELECT count(*)::int FROM l) AS logs,
+           (SELECT count(*)::int FROM s) AS states`;
+}
+
+function buildFailureSql() {
+  return `WITH w AS (
+      INSERT INTO mifit_sync_window
+        (key, window_from, window_to, state, run_id, row_count, changed_count, digest, fetched_at, duration_ms, error)
+      VALUES ($1, $4::date, $5::date, 'failed', $6, 0, 0, NULL, now(), $7, $8)
+      ON CONFLICT (key, window_from, window_to) DO UPDATE SET
+        state = 'failed',
+        run_id = EXCLUDED.run_id,
+        row_count = 0,
+        changed_count = 0,
+        fetched_at = now(),
+        duration_ms = EXCLUDED.duration_ms,
+        error = EXCLUDED.error
+      WHERE mifit_sync_window.state <> 'clean'
+      RETURNING 1
+    ),
+    l AS (
+      INSERT INTO mifit_sync_task_log
+        (run_id, key, kind, critical, window_from, window_to, status, rows_processed, rows_changed, duration_ms, error)
+      VALUES ($6, $1, $2, $3, $4::date, $5::date, 'failed', 0, 0, $7, $8)
+      RETURNING 1
+    ),
+    s AS (
+      INSERT INTO mifit_sync_key_state
+        (key, last_attempt_at, last_success_at, last_status, last_error, last_rows, last_changed, consecutive_failures, updated_at)
+      VALUES ($1, now(), NULL, 'failed', $8, 0, 0, 1, now())
+      ON CONFLICT (key) DO UPDATE SET
+        last_attempt_at = now(),
+        last_status = 'failed',
+        last_error = EXCLUDED.last_error,
+        last_rows = 0,
+        last_changed = 0,
+        consecutive_failures = mifit_sync_key_state.consecutive_failures + 1,
+        updated_at = now()
+      RETURNING 1
+    )
+    SELECT (SELECT count(*)::int FROM w) AS windows,
+           (SELECT count(*)::int FROM l) AS logs,
+           (SELECT count(*)::int FROM s) AS states`;
+}
+
+function loadConfig() {
+  const env = loadEnv();
+  const today = shanghaiDate(0);
+  const databaseUrl = process.env.DATABASE_URL || env.DATABASE_URL;
+  const pythonBin =
+    process.env.MIFIT_PYTHON ||
+    env.MIFIT_PYTHON ||
+    "/home/ubuntu/mifit-venv/bin/python";
+  const days = Number(argValue("--days") || process.env.MIFIT_DAYS || env.MIFIT_DAYS || 10);
+  let explicitTo = argValue("--to");
+  let explicitFrom = argValue("--from");
+  if (explicitFrom && !explicitTo) explicitTo = today;
+  if (!explicitFrom && explicitTo) explicitFrom = addDays(explicitTo, -(Math.max(1, days) - 1));
+  if ((explicitFrom && !/^\d{4}-\d{2}-\d{2}$/.test(explicitFrom)) ||
+      (explicitTo && !/^\d{4}-\d{2}-\d{2}$/.test(explicitTo))) {
+    throw new Error(`日期格式错误: ${explicitFrom} ~ ${explicitTo}`);
+  }
+  const onlyRaw = argValue("--only");
+  const only = onlyRaw
+    ? onlyRaw.split(",").map((s) => s.trim()).filter(Boolean)
+    : null;
+  return {
+    databaseUrl,
+    pythonBin,
+    today,
+    days,
+    explicitFrom,
+    explicitTo,
+    audit: AUDIT,
+    epoch: env.MIFIT_EPOCH || DEFAULT_EPOCH,
+    chunkDays: Math.max(1, Number(argValue("--chunk-days") || env.MIFIT_CHUNK_DAYS || 14)),
+    auditDays: Math.max(1, Number(env.MIFIT_AUDIT_DAYS || 35)),
+    tailDays: Math.max(1, days),
+    delay: Number(process.env.MIFIT_DELAY || env.MIFIT_DELAY || 0.2),
+    requestTimeout: Number(process.env.MIFIT_REQUEST_TIMEOUT || env.MIFIT_REQUEST_TIMEOUT || 15),
+    retries: Math.max(1, Number(process.env.MIFIT_RETRIES || env.MIFIT_RETRIES || 2)),
+    concurrency: Math.max(
+      1,
+      Number(argValue("--concurrency") || process.env.MIFIT_CONCURRENCY || env.MIFIT_CONCURRENCY || 3)
+    ),
+    timeoutCritical: Number(env.MIFIT_TIMEOUT_CRITICAL_MS || 90000),
+    timeoutOptional: Number(env.MIFIT_TIMEOUT_OPTIONAL_MS || 22000),
+    archiveKeepDays: Number(env.MIFIT_ARCHIVE_KEEP_DAYS || 14),
+    only,
+  };
+}
+
+function selectTasks(cfg) {
+  let tasks = TASKS.slice();
+  if (cfg.only) {
+    tasks = tasks.filter((t) =>
+      cfg.only.some((o) => t.key === o || t.key.startsWith(o) || (o === "core" && t.critical))
     );
   }
-  return rows.length;
+  return tasks.sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key));
 }
 
-async function upsertDomain(sql, domain, records) {
-  const spec = COLUMNS[domain];
-  if (records.length === 0) return 0;
-  const rows = records.map(spec.map).filter((r) => r[spec.key] !== null);
-  return upsertRows(sql, spec.table, spec.key, spec.cols, rows, domain);
+function splitRange(from, to, chunkDays) {
+  const windows = [];
+  let cur = from;
+  let guard = 0;
+  while (cur <= to && guard++ < 10000) {
+    let end = addDays(cur, chunkDays - 1);
+    if (end > to) end = to;
+    windows.push({ from: cur, to: end });
+    cur = addDays(end, 1);
+  }
+  return windows;
 }
 
-async function upsertWorkoutDetail(sql, records) {
-  const rows = records
-    .map((r) => {
-      const w = r && typeof r.workout === "object" && r.workout ? r.workout : {};
-      return {
-        start_epoch_s: bigint(w.start_epoch_s),
-        end_epoch_s: bigint(w.end_epoch_s),
-        sport: n(w.sport),
-        data: r,
-      };
-    })
-    .filter((r) => r.start_epoch_s !== null);
-  return upsertRows(
-    sql,
-    "mifit_workout_detail",
-    "start_epoch_s",
-    [
-      ["start_epoch_s", "bigint"],
-      ["end_epoch_s", "bigint"],
-      ["sport", "text"],
-      ["data", "jsonb"],
-    ],
-    rows,
-    "workout_detail"
-  );
+function planTasks(tasks, coverage, cfg) {
+  const { today, epoch, tailDays, auditDays, chunkDays, explicitFrom, explicitTo, audit } = cfg;
+  const plan = [];
+  for (const task of tasks) {
+    let windows = [];
+    if (task.kind === "profile") {
+      const from = explicitFrom || today;
+      const to = explicitTo || today;
+      windows = [{ from, to }];
+    } else if (explicitFrom) {
+      windows = splitRange(explicitFrom, explicitTo, chunkDays);
+    } else if (audit) {
+      const start = epoch < addDays(today, -(auditDays - 1)) ? addDays(today, -(auditDays - 1)) : epoch;
+      windows = splitRange(start, today, chunkDays);
+    } else {
+      const covered = coverage.daysByKey.get(task.key) || new Set();
+      const needed = new Set();
+      for (let i = 0; i < tailDays; i++) {
+        const d = addDays(today, -i);
+        if (d >= epoch) needed.add(d);
+      }
+      for (let d = epoch; d <= today; d = addDays(d, 1)) {
+        if (!covered.has(d)) needed.add(d);
+      }
+      const sorted = [...needed].sort();
+      let rangeStart = null;
+      let prev = null;
+      for (const d of sorted) {
+        if (rangeStart === null) {
+          rangeStart = d;
+          prev = d;
+          continue;
+        }
+        if (addDays(prev, 1) !== d) {
+          for (const w of splitRange(rangeStart, prev, chunkDays)) {
+            windows.push(w);
+          }
+          rangeStart = d;
+        }
+        prev = d;
+      }
+      if (rangeStart !== null) {
+        for (const w of splitRange(rangeStart, prev, chunkDays)) windows.push(w);
+      }
+    }
+    for (const w of windows) {
+      plan.push({
+        task,
+        from: w.from,
+        to: w.to,
+        priorRowCount: coverage.priorCounts.get(`${task.key}|${w.from}|${w.to}`) ?? null,
+        timeoutMs: task.critical ? cfg.timeoutCritical : cfg.timeoutOptional,
+      });
+    }
+  }
+  return plan;
 }
 
-async function upsertProfile(sql, data) {
+async function ensureSchema(sql) {
+  const has = (
+    await withRetry(
+      () =>
+        sql.query(
+          "SELECT to_regclass('public.mifit_sync_key_state') IS NOT NULL AS ok",
+          []
+        ),
+      "检查表结构"
+    )
+  )[0].ok;
+  if (has) return;
+  for (const stmt of SCHEMA) {
+    await withRetry(() => sql.query(stmt, []), "建表", 4);
+  }
+}
+
+async function upsertRegistry(sql) {
+  const rows = TASKS.map((t) => ({ key: t.key, kind: t.kind, critical: t.critical }));
   await withRetry(
     () =>
       sql.query(
-        `INSERT INTO mifit_profile (id, fetched_at, records, raw)
-         VALUES (true, now(), $1::jsonb, $2::jsonb)
-         ON CONFLICT (id) DO UPDATE SET
-           fetched_at = now(), records = EXCLUDED.records, raw = EXCLUDED.raw`,
-        [JSON.stringify(data.records ?? []), JSON.stringify(data.raw ?? [])]
+        `INSERT INTO mifit_sync_key (key, kind, critical, updated_at)
+         SELECT key, kind, critical, now()
+         FROM jsonb_to_recordset($1::jsonb) AS x(key text, kind text, critical boolean)
+         ON CONFLICT (key) DO UPDATE SET
+           kind = EXCLUDED.kind, critical = EXCLUDED.critical, updated_at = now()`,
+        [JSON.stringify(rows)]
       ),
-    "写入 mifit_profile"
+    "写入同步 key 注册表"
   );
-  return 1;
 }
 
-async function upsertRawRows(sql, fallbackKey, rawRows) {
-  const rows = [];
-  for (const r of rawRows) {
-    if (!r || typeof r !== "object") continue;
-    const ts = Number(r.time);
-    if (!Number.isFinite(ts)) continue;
-    const key = typeof r.key === "string" && r.key ? r.key : fallbackKey;
-    if (r.value && typeof r.value === "object" && !Array.isArray(r.value)) {
-      const nums = Object.entries(r.value).filter(
-        ([k, v]) =>
-          !k.toLowerCase().includes("time") &&
-          !k.toLowerCase().endsWith("timestamp") &&
-          typeof v === "number"
-      );
-      if (nums.length > 0 && nums.every(([, v]) => v === 0)) continue;
+async function loadCoverage(sql) {
+  const rows = await withRetry(
+    () =>
+      sql.query(
+        `SELECT key, window_from::text AS f, window_to::text AS t, row_count
+         FROM mifit_sync_window WHERE state = 'clean'`,
+        []
+      ),
+    "读取覆盖账本"
+  );
+  const daysByKey = new Map();
+  const priorCounts = new Map();
+  for (const row of rows) {
+    if (!daysByKey.has(row.key)) daysByKey.set(row.key, new Set());
+    const set = daysByKey.get(row.key);
+    for (const d of dayList(row.f, row.t)) set.add(d);
+    priorCounts.set(`${row.key}|${row.f}|${row.t}`, Number(row.row_count || 0));
+  }
+  return { daysByKey, priorCounts, windowCount: rows.length };
+}
+
+function fetchTask(cfg, item, outFile) {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    const task = item.task;
+    const retries = task.critical ? cfg.retries : 1;
+    const reqTimeout = task.critical ? cfg.requestTimeout : Math.min(cfg.requestTimeout, 12);
+    const child = spawn(
+      cfg.pythonBin,
+      [
+        "-u",
+        path.join(__dirname, "export.py"),
+        "--task",
+        task.key,
+        "--from",
+        item.from,
+        "--to",
+        item.to,
+        "--out",
+        outFile,
+        "--delay",
+        String(cfg.delay),
+        "--request-timeout",
+        String(reqTimeout),
+        "--retries",
+        String(retries),
+      ],
+      { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    const append = (prev, chunk) => (prev + chunk.toString()).slice(-200000);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* 忽略 */
+      }
+    }, item.timeoutMs);
+    child.stdout.on("data", (d) => {
+      stdout = append(stdout, d);
+    });
+    child.stderr.on("data", (d) => {
+      stderr = append(stderr, d);
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`${task.key} 启动失败: ${redactError(err)}`));
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const line of `${stderr}\n${stdout}`.trim().split(/\r?\n/)) {
+        if (line.trim()) log(line.trim(), false);
+      }
+      if (timedOut) {
+        reject(new Error(`任务超时 ${item.timeoutMs}ms 已终止`));
+        return;
+      }
+      if (code !== 0) {
+        const msg = (stderr || stdout || "").trim().split(/\r?\n/).filter(Boolean).slice(-2).join(" | ");
+        reject(new Error(redactError(msg) || `退出码 ${code}`));
+        return;
+      }
+      if (!fs.existsSync(outFile)) {
+        reject(new Error("任务未写出暂存文件"));
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+async function recordFailure(sql, task, item, runId, durationMs, errMsg) {
+  const params = [task.key, task.kind, task.critical, item.from, item.to, runId, durationMs, errMsg];
+  await withRetry(() => sql.query(buildFailureSql(), params), `记录失败 ${task.key}`, 3);
+}
+
+async function executeItem(ctx, item, runDir) {
+  const { sql, cfg, runId, priorCounts, failedOptionalKeys } = ctx;
+  const task = item.task;
+  const started = Date.now();
+  if (!task.critical && failedOptionalKeys.has(task.key)) {
+    const result = {
+      key: task.key,
+      kind: task.kind,
+      critical: false,
+      window_from: item.from,
+      window_to: item.to,
+      status: "skipped",
+      rows_processed: 0,
+      rows_changed: 0,
+      duration_ms: 0,
+      error: "同一 key 本轮前序窗口已失败，跳过剩余窗口",
+    };
+    log(`[${task.key}] ${item.from}..${item.to} 跳过: 前序窗口已失败`);
+    return result;
+  }
+  const outRel = path.join("tasks", `${task.slug}__${item.from}__${item.to}.json`);
+  const outFile = path.join(runDir, outRel);
+  try {
+    await fetchTask(cfg, item, outFile);
+    const text = fs.readFileSync(outFile, "utf8");
+    const digest = crypto.createHash("sha256").update(text).digest("hex");
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error("暂存文件 JSON 解析失败");
     }
-    rows.push({
-      key,
-      time: Math.round(ts),
-      sid: n(r.sid),
-      update_time: bigint(r.update_time),
-      zone_name: n(r.zone_name),
-      zone_offset: int(r.zone_offset),
-      value: r.value === undefined ? null : r.value,
-    });
+    validatePayload(task, data);
+    const prepared = prepareRows(task, data);
+    const prior = priorCounts.get(`${task.key}|${item.from}|${item.to}`);
+    if (prior > 0 && prepared.rows.length === 0) {
+      throw new Error(`异常空结果: 同一窗口上次 ${prior} 行，本次 0 行`);
+    }
+    const durationMs = Date.now() - started;
+    const applySql = buildApplySql(task, prepared);
+    const params = [
+      JSON.stringify(prepared.rows),
+      task.key,
+      task.kind,
+      task.critical,
+      item.from,
+      item.to,
+      runId,
+      prepared.rows.length,
+      digest,
+      durationMs,
+    ];
+    const resp = await withRetry(
+      () => sql.query(applySql, params),
+      `提交 ${task.key} ${item.from}..${item.to}`,
+      4
+    );
+    const changed = Number(resp?.[0]?.changed ?? 0);
+    log(
+      `[${task.key}] ${item.from}..${item.to} 成功 行=${prepared.rows.length} 变化=${changed} 耗时=${(durationMs / 1000).toFixed(1)}s`
+    );
+    return {
+      key: task.key,
+      kind: task.kind,
+      critical: task.critical,
+      window_from: item.from,
+      window_to: item.to,
+      status: "success",
+      rows_processed: prepared.rows.length,
+      rows_changed: changed,
+      duration_ms: durationMs,
+      digest,
+      file: outRel.replace(/\\/g, "/"),
+    };
+  } catch (err) {
+    const durationMs = Date.now() - started;
+    const errMsg = redactError(err);
+    if (!task.critical) failedOptionalKeys.add(task.key);
+    try {
+      await recordFailure(sql, task, item, runId, durationMs, errMsg);
+    } catch (recordErr) {
+      log(`记录失败状态出错 ${task.key}: ${redactError(recordErr)}`, true);
+    }
+    log(
+      `[${task.key}] ${item.from}..${item.to} 失败 耗时=${(durationMs / 1000).toFixed(1)}s: ${errMsg}`,
+      task.critical
+    );
+    return {
+      key: task.key,
+      kind: task.kind,
+      critical: task.critical,
+      window_from: item.from,
+      window_to: item.to,
+      status: "failed",
+      rows_processed: 0,
+      rows_changed: 0,
+      duration_ms: durationMs,
+      error: errMsg,
+      file: null,
+    };
   }
-  return upsertRows(
-    sql,
-    "mifit_raw",
-    "key, time",
-    [
-      ["key", "text"],
-      ["time", "bigint"],
-      ["sid", "text"],
-      ["update_time", "bigint"],
-      ["zone_name", "text"],
-      ["zone_offset", "int"],
-      ["value", "jsonb"],
-    ],
-    rows,
-    "mifit_raw"
-  );
 }
 
-async function upsertDailyReport(sql, fallbackKey, fallbackTag, rawRows) {
-  const rows = [];
-  for (const r of rawRows) {
-    if (!r || typeof r !== "object") continue;
-    const ts = Number(r.time);
-    if (!Number.isFinite(ts)) continue;
-    rows.push({
-      key: typeof r.key === "string" && r.key ? r.key : fallbackKey,
-      tag: typeof r.tag === "string" && r.tag ? r.tag : fallbackTag,
-      time: Math.round(ts),
-      value: r.value === undefined ? null : r.value,
-      raw: r,
-    });
+function cleanupOldRuns(keepDays, currentRunId) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(RUNS_DIR, { withFileTypes: true });
+  } catch {
+    return;
   }
-  return upsertRows(
-    sql,
-    "mifit_daily_report",
-    "key, tag, time",
-    [
-      ["key", "text"],
-      ["tag", "text"],
-      ["time", "bigint"],
-      ["value", "jsonb"],
-      ["raw", "jsonb"],
-    ],
-    rows,
-    "mifit_daily_report"
-  );
+  const cutoff = Date.now() - Math.max(1, keepDays) * 86400 * 1000;
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name === currentRunId) continue;
+    const p = path.join(RUNS_DIR, ent.name);
+    try {
+      const st = fs.statSync(p);
+      if (st.mtimeMs < cutoff) fs.rmSync(p, { recursive: true, force: true });
+    } catch {
+      /* 清理失败不影响主流程 */
+    }
+  }
 }
 
 async function verify(sql) {
@@ -675,10 +1421,7 @@ async function verify(sql) {
   ];
   for (const table of tables) {
     const r = (
-      await withRetry(
-        () => sql.query(`SELECT count(*) AS n FROM ${table}`, []),
-        `统计 ${table}`
-      )
+      await withRetry(() => sql.query(`SELECT count(*)::int AS n FROM ${table}`, []), `统计 ${table}`)
     )[0];
     log(`${table}: ${r.n} 行`);
   }
@@ -688,128 +1431,290 @@ async function verify(sql) {
       "读取状态"
     )
   )[0];
-  log(`同步状态: ${state?.last_status ?? "无"} ${state?.last_sync_at ?? ""}`);
+  log(
+    `同步状态: ${state?.last_status ?? "无"} ${state?.last_sync_at ?? ""} 范围 ${state?.last_from ?? "-"}..${state?.last_to ?? "-"}`
+  );
+  if (state?.last_error) log(`最近错误: ${String(state.last_error).slice(0, 300)}`);
+
+  const cfg = loadConfig();
+  const today = cfg.today;
+  const checkEnd = addDays(today, -1);
+  const windows = await withRetry(
+    () =>
+      sql.query(
+        `SELECT key, window_from::text AS f, window_to::text AS t, row_count
+         FROM mifit_sync_window WHERE state = 'clean'`,
+        []
+      ),
+    "读取覆盖账本"
+  );
+  const coverage = new Map();
+  for (const w of windows) {
+    if (!coverage.has(w.key)) coverage.set(w.key, new Set());
+    const set = coverage.get(w.key);
+    for (const d of dayList(w.f, w.t)) set.add(d);
+  }
+  let total = 0;
+  let complete = 0;
+  const criticalMissing = [];
+  const optionalMissing = [];
+  for (const task of TASKS) {
+    if (task.kind === "profile") continue;
+    total++;
+    const set = coverage.get(task.key) || new Set();
+    let missing = 0;
+    for (let d = cfg.epoch; d <= checkEnd; d = addDays(d, 1)) {
+      if (!set.has(d)) missing++;
+    }
+    if (missing === 0) complete++;
+    else if (task.critical) criticalMissing.push(`${task.key}:${missing}天`);
+    else optionalMissing.push(`${task.key}:${missing}天`);
+  }
+  log(`基线覆盖: 完整 ${complete}/${total} 个 key，关键缺口 ${criticalMissing.length} 个，可选缺口 ${optionalMissing.length} 个`);
+  if (criticalMissing.length) log(`关键 key 覆盖缺口: ${criticalMissing.slice(0, 30).join(", ")}`, true);
+  else log("关键 key 覆盖完整");
+
+  const failedStates = await withRetry(
+    () =>
+      sql.query(
+        `SELECT key, last_status, consecutive_failures, left(coalesce(last_error, ''), 160) AS err
+         FROM mifit_sync_key_state
+         WHERE last_status IS DISTINCT FROM 'success'
+         ORDER BY consecutive_failures DESC, key LIMIT 30`,
+        []
+      ),
+    "读取 key 状态"
+  );
+  if (failedStates.length) {
+    log(`最近未成功的 key ${failedStates.length} 个:`);
+    for (const r of failedStates) {
+      log(`  ${r.key} [${r.last_status}] 连续失败 ${r.consecutive_failures}: ${r.err}`);
+    }
+  } else {
+    log("所有 key 最近状态均为 success");
+  }
+  const recentFailures = await withRetry(
+    () =>
+      sql.query(
+        `SELECT run_id, key, window_from::text AS f, window_to::text AS t,
+                left(coalesce(error, ''), 200) AS err, created_at
+         FROM mifit_sync_task_log
+         WHERE status = 'failed'
+         ORDER BY id DESC LIMIT 12`,
+        []
+      ),
+    "读取失败日志"
+  );
+  if (recentFailures.length) {
+    log(`最近失败任务 ${recentFailures.length} 条:`);
+    for (const r of recentFailures) {
+      log(`  ${r.key} ${r.f}..${r.t} ${String(r.created_at)}: ${r.err}`);
+    }
+  }
+  const sleepLatest = await withRetry(
+    () =>
+      sql.query(
+        `SELECT date::text AS date, asleep_min, deep_min, rem_min, awake_min
+         FROM mifit_sleep ORDER BY date DESC LIMIT 3`,
+        []
+      ),
+    "读取最近睡眠"
+  );
+  if (sleepLatest.length) {
+    log("最近结构化睡眠:");
+    for (const r of sleepLatest) {
+      log(
+        `  ${r.date} 睡眠${Math.round(Number(r.asleep_min || 0))}分 深睡${Math.round(Number(r.deep_min || 0))}分 REM${Math.round(Number(r.rem_min || 0))}分 清醒${Math.round(Number(r.awake_min || 0))}分`
+      );
+    }
+  }
+  const rawSleep = await withRetry(
+    () =>
+      sql.query(
+        `SELECT to_char(max(to_timestamp(time)) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI') AS latest,
+                count(*)::int AS n
+         FROM mifit_raw WHERE key = 'sleep'`,
+        []
+      ),
+    "读取原始睡眠"
+  );
+  if (rawSleep[0]) {
+    log(`原始睡眠最新: ${rawSleep[0].latest ?? "-"}，共 ${rawSleep[0].n} 行`);
+  }
 }
 
 async function main() {
+  if (HELP) {
+    console.log(
+      [
+        "用法: node sync.mjs [选项]",
+        "  --verify                 查看行数、覆盖缺口和最近失败",
+        "  --plan                   只输出计划任务",
+        "  --audit                  强制重拉最近审计窗口",
+        "  --from/--to YYYY-MM-DD   显式范围回填",
+        "  --days N                 尾部回看天数，默认 10",
+        "  --only key1,key2         只跑指定 key 或前缀，也可用 core",
+        "  --chunk-days N           每个任务窗口最大天数，默认 14",
+        "  --concurrency N          并发任务数，默认 3",
+        "  --quiet                  只在失败和汇总时输出到控制台",
+      ].join("\n")
+    );
+    return;
+  }
   rotateLog();
   const started = Date.now();
-  const env = loadEnv();
-  const databaseUrl = process.env.DATABASE_URL || env.DATABASE_URL;
-  const pythonBin =
-    process.env.MIFIT_PYTHON ||
-    env.MIFIT_PYTHON ||
-    "/home/ubuntu/mifit-venv/bin/python";
-  const delay = Number(process.env.MIFIT_DELAY || env.MIFIT_DELAY || 0.2);
-  const days = Number(argValue("--days") || process.env.MIFIT_DAYS || env.MIFIT_DAYS || 7);
-  const to = argValue("--to") || shanghaiDate(0);
-  const from = argValue("--from") || shanghaiDate(days - 1);
-
-  if (!databaseUrl) throw new Error("缺少 DATABASE_URL");
-  if (!fs.existsSync(pythonBin)) throw new Error(`找不到 python: ${pythonBin}`);
+  const cfg = loadConfig();
+  if (!cfg.databaseUrl) throw new Error("缺少 DATABASE_URL");
+  if (!fs.existsSync(cfg.pythonBin)) throw new Error(`找不到 python: ${cfg.pythonBin}`);
   if (!fs.existsSync(path.join(__dirname, "export.py"))) throw new Error("缺少 export.py");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
-    throw new Error(`日期格式错误: ${from} ~ ${to}`);
-  }
+  const sql = createClient(cfg.databaseUrl);
 
-  if (!acquireLock()) {
-    log("已有同步进程在运行，本次跳过");
+  if (VERIFY) {
+    await ensureSchema(sql);
+    await verify(sql);
     return;
   }
 
+  if (!acquireLock()) {
+    log("已有同步进程在运行，本次跳过", true);
+    return;
+  }
   try {
-    const sql = createClient(databaseUrl);
-    if (VERIFY) {
-      await verify(sql);
+    await ensureSchema(sql);
+    await upsertRegistry(sql);
+    const coverage = await loadCoverage(sql);
+    const tasks = selectTasks(cfg);
+    const plan = planTasks(tasks, coverage, cfg);
+    const keyCount = new Set(plan.map((p) => p.task.key)).size;
+    const criticalTasks = plan.filter((p) => p.task.critical).length;
+    if (PLAN) {
+      log(`计划: ${plan.length} 个窗口任务，${keyCount} 个 key，其中关键任务 ${criticalTasks} 个`);
+      for (const item of plan.slice(0, 200)) {
+        log(
+          `  ${item.task.critical ? "关键" : "可选"} ${item.task.key} ${item.from}..${item.to} 超时${item.timeoutMs}ms`
+        );
+      }
+      if (plan.length > 200) log(`  ... 其余 ${plan.length - 200} 个任务省略`);
+      return;
+    }
+    if (plan.length === 0) {
+      log("没有需要执行的任务", true);
       return;
     }
 
-    log(`开始导出 ${from} ~ ${to}（${days} 天）`);
-    const hasSchema = (
-      await withRetry(
-        () => sql.query("SELECT to_regclass('public.mifit_raw') IS NOT NULL AS ok", []),
-        "检查 schema"
-      )
-    )[0].ok;
-    if (!hasSchema) {
-      log("创建或补齐表结构");
-      for (const stmt of SCHEMA) {
-        await withRetry(() => sql.query(stmt, []), "建表");
-      }
-    }
-
-    const manifest = runExport(pythonBin, from, to, delay);
-    const errors = [...(manifest.errors || [])];
-    let totalRows = 0;
-
-    for (const [domain, info] of Object.entries(manifest.domains || {})) {
-      const data = JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, info.file), "utf8"));
-      const count =
-        domain === "workout_detail"
-          ? await upsertWorkoutDetail(sql, data.records || [])
-          : await upsertDomain(sql, domain, data.records || []);
-      totalRows += count;
-      log(`${domain}: 写入 ${count} 条`);
-    }
-    if (manifest.profile) {
-      const data = JSON.parse(
-        fs.readFileSync(path.join(ARCHIVE_DIR, manifest.profile.file), "utf8")
-      );
-      totalRows += await upsertProfile(sql, data);
-      log("profile: 写入 1 条");
-    }
-
-    let rawRows = 0;
-    let rawKeys = 0;
-    for (const [key, info] of Object.entries(manifest.raw || {})) {
-      const data = JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, info.file), "utf8"));
-      const count = await upsertRawRows(sql, key, data.raw || []);
-      rawRows += count;
-      if (count > 0) {
-        rawKeys += 1;
-        log(`raw ${key}: 写入 ${count} 行`);
-      }
-    }
-    totalRows += rawRows;
-    log(`原始 key 合计 ${rawKeys} 个有数据，写入 ${rawRows} 行`);
-
-    let dailyRows = 0;
-    for (const [name, info] of Object.entries(manifest.daily || {})) {
-      const data = JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, info.file), "utf8"));
-      const count = await upsertDailyReport(sql, info.key, info.tag, data.raw || []);
-      dailyRows += count;
-      if (count > 0) log(`daily ${name}: 写入 ${count} 行`);
-    }
-    totalRows += dailyRows;
-
-    for (const e of errors) log(`导出失败: ${e}`, true);
-
-    const status = errors.length === 0 ? "success" : "partial";
-    await withRetry(
-      () =>
-        sql.query(
-          `UPDATE mifit_sync_state
-           SET last_sync_at = now(), last_from = $1, last_to = $2,
-               rows_upserted = $3, last_status = $4, last_error = $5
-           WHERE id = true`,
-          [from, to, totalRows, status, errors.length ? errors.join("; ").slice(0, 2000) : null]
-        ),
-      "更新同步状态"
+    const runId = `${new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}-${crypto
+      .randomBytes(3)
+      .toString("hex")}`;
+    const runDir = path.join(RUNS_DIR, runId);
+    fs.mkdirSync(path.join(runDir, "tasks"), { recursive: true });
+    log(
+      `开始同步 run=${runId} 任务=${plan.length} key=${keyCount} 并发=${cfg.concurrency} 模式=${
+        cfg.explicitFrom ? `显式 ${cfg.explicitFrom}..${cfg.explicitTo}` : cfg.audit ? `审计 ${cfg.auditDays} 天` : `增量 尾部${cfg.tailDays}天`
+      }`,
+      true
     );
 
-    const secs = ((Date.now() - started) / 1000).toFixed(1);
-    if (errors.length > 0) {
-      log(`部分完成：写入 ${totalRows} 条，失败 ${errors.length} 个域，耗时 ${secs}s`);
-      process.exitCode = 1;
-    } else {
-      log(`完成：写入 ${totalRows} 条，耗时 ${secs}s`);
+    const ctx = {
+      sql,
+      cfg,
+      runId,
+      priorCounts: coverage.priorCounts,
+      failedOptionalKeys: new Set(),
+    };
+    const results = [];
+    let cursor = 0;
+    async function worker() {
+      for (;;) {
+        const idx = cursor++;
+        if (idx >= plan.length) break;
+        const item = plan[idx];
+        const result = await executeItem(ctx, item, runDir);
+        results.push(result);
+      }
     }
+    const workers = Array.from({ length: Math.min(cfg.concurrency, plan.length) }, () => worker());
+    await Promise.all(workers);
+
+    results.sort((a, b) => {
+      const p = String(a.key).localeCompare(String(b.key));
+      if (p !== 0) return p;
+      return String(a.window_from).localeCompare(String(b.window_from));
+    });
+    const failed = results.filter((r) => r.status === "failed");
+    const criticalFailed = failed.filter((r) => r.critical);
+    const optionalFailed = failed.filter((r) => !r.critical);
+    const skipped = results.filter((r) => r.status === "skipped");
+    const totalRows = results.reduce((s, r) => s + Number(r.rows_processed || 0), 0);
+    const totalChanged = results.reduce((s, r) => s + Number(r.rows_changed || 0), 0);
+    const status = criticalFailed.length > 0 ? "failed" : optionalFailed.length > 0 ? "degraded" : "success";
+    const errorText =
+      failed.length > 0
+        ? failed
+            .slice(0, 30)
+            .map((r) => `${r.key} ${r.window_from}..${r.window_to}: ${r.error}`)
+            .join("; ")
+            .slice(0, 4000)
+        : null;
+    const allFrom = results.map((r) => r.window_from).filter(Boolean).sort()[0] || cfg.today;
+    const allTo = results.map((r) => r.window_to).filter(Boolean).sort().slice(-1)[0] || cfg.today;
+    try {
+      await withRetry(
+        () =>
+          sql.query(
+            `UPDATE mifit_sync_state
+             SET last_sync_at = now(), last_from = $1, last_to = $2,
+                 rows_upserted = $3, last_status = $4, last_error = $5
+             WHERE id = true`,
+            [allFrom, allTo, totalChanged, status, errorText]
+          ),
+        "更新同步状态"
+      );
+    } catch (err) {
+      log(`更新同步状态失败: ${redactError(err)}`, true);
+    }
+
+    const durationMs = Date.now() - started;
+    const manifest = {
+      run_id: runId,
+      started_at: new Date(started).toISOString(),
+      finished_at: new Date().toISOString(),
+      duration_ms: durationMs,
+      status,
+      mode: cfg.explicitFrom ? "explicit" : cfg.audit ? "audit" : "incremental",
+      range_from: allFrom,
+      range_to: allTo,
+      tasks: results.length,
+      key_count: keyCount,
+      rows_processed: totalRows,
+      rows_changed: totalChanged,
+      failed_critical: criticalFailed.length,
+      failed_optional: optionalFailed.length,
+      skipped: skipped.length,
+      tasks_detail: results,
+    };
+    writeJsonAtomic(path.join(runDir, "manifest.json"), manifest);
+    const publicManifest = { ...manifest, run_dir: `runs/${runId}` };
+    writeJsonAtomic(path.join(ARCHIVE_DIR, "latest.json"), publicManifest);
+    writeJsonAtomic(path.join(ARCHIVE_DIR, "manifest.json"), publicManifest);
+    cleanupOldRuns(cfg.archiveKeepDays, runId);
+
+    log(
+      `同步${status === "success" ? "完成" : status === "degraded" ? "降级完成" : "失败"}：任务 ${results.length}，` +
+        `成功 ${results.length - failed.length - skipped.length}，失败关键 ${criticalFailed.length}，失败可选 ${optionalFailed.length}，` +
+        `跳过 ${skipped.length}，处理 ${totalRows} 行，变化 ${totalChanged} 行，耗时 ${(durationMs / 1000).toFixed(1)}s`,
+      true
+    );
+    for (const r of failed.slice(0, 15)) {
+      log(`失败: ${r.key} ${r.window_from}..${r.window_to}: ${r.error}`, r.critical);
+    }
+    if (failed.length > 15) log(`另有 ${failed.length - 15} 个失败任务，详见 ${path.join("logs", "sync.log")}`);
+    if (status === "failed") process.exitCode = 1;
   } finally {
     releaseLock();
   }
 }
 
 main().catch((err) => {
-  log(`同步失败: ${err.message}`, true);
+  log(`同步失败: ${redactError(err)}`, true);
   process.exit(1);
 });
